@@ -1,5 +1,6 @@
+import { isAbsolute } from "node:path";
 import type { ExecResult } from "../transport/ssh.js";
-import { shellQuote, type TargetExecutor } from "../transport/target.js";
+import { isLocalExecutable, shellQuote, type TargetExecutor } from "../transport/target.js";
 import { getDesktopOrigin } from "./desktop.js";
 import { SECURE_INPUT_PID_COMMAND } from "./session.js";
 
@@ -62,10 +63,20 @@ const PROTECTED_OWNERS: Record<string, DetectedPrompt["kind"]> = {
   universalAccessAuthWarn: "tcc-consent",
   CoreAuthUI: "security-agent",
   LocalAuthenticationUIAgent: "security-agent",
+  LocalAuthenticationRemoteService: "security-agent",
+  LocalAuthenticationRemoteServic: "security-agent",
   AuthenticationServicesAgent: "security-agent",
   loginwindow: "loginwindow",
   "Keychain Circle Notification": "keychain",
 };
+
+const CHROME_OWNERS = new Set([
+  "Window Server",
+  "Wallpaper",
+  "Dock",
+  "Control Center",
+  "Notification Center",
+]);
 
 /** Lists windows larger than 80x40, including the off-screen ones that host System Settings pages. */
 const LIST_WINDOWS_JXA = `
@@ -82,7 +93,11 @@ const pathOf = (pid) => {
   }
   return paths[pid];
 };
-JSON.stringify(windows.filter((w) => w.kCGWindowBounds.Width > 80 && w.kCGWindowBounds.Height > 40).map((w) => ({
+JSON.stringify(windows.filter((w) => {
+  const b = w.kCGWindowBounds;
+  const owner = String(w.kCGWindowOwnerName || "");
+  return (b.Width > 80 && b.Height > 40) || (owner.startsWith("LocalAuthenticationRemoteServic") && b.Width >= 80 && b.Height >= 20);
+}).map((w) => ({
   number: w.kCGWindowNumber,
   onScreen: Boolean(w.kCGWindowIsOnscreen),
   ownerName: String(w.kCGWindowOwnerName || ""),
@@ -90,6 +105,7 @@ JSON.stringify(windows.filter((w) => w.kCGWindowBounds.Width > 80 && w.kCGWindow
   windowTitle: String(w.kCGWindowName || ""),
   pid: w.kCGWindowOwnerPID,
   layer: w.kCGWindowLayer,
+  alpha: w.kCGWindowAlpha,
   bounds: { x: w.kCGWindowBounds.X, y: w.kCGWindowBounds.Y, width: w.kCGWindowBounds.Width, height: w.kCGWindowBounds.Height },
 })));
 `;
@@ -102,6 +118,7 @@ export interface ListedWindow {
   windowTitle: string;
   pid: number;
   layer: number;
+  alpha?: number;
   bounds: { x: number; y: number; width: number; height: number };
 }
 
@@ -129,19 +146,122 @@ export function findVisiblePrivacyPage(windows: ListedWindow[]): ListedWindow | 
   return newestPage === privacy ? privacy : null;
 }
 
+export function classifyListedWindows(windows: ListedWindow[]): DetectedPrompt[] {
+  const prompts: DetectedPrompt[] = [];
+  const privacyPage = findVisiblePrivacyPage(windows);
+  for (const item of windows) {
+    let kind: DetectedPrompt["kind"] | null = null;
+    if (item === privacyPage) kind = "system-settings-privacy";
+    else if (item.onScreen && item.bounds.width > 80 && item.bounds.height > 40) {
+      kind = PROTECTED_OWNERS[item.ownerName] ?? null;
+    }
+    if (kind === "security-agent" && /keychain/i.test(item.windowTitle)) {
+      kind = "keychain";
+    }
+    // Ignore background loginwindow wallpaper layers (layer < 0)
+    if (kind === "loginwindow" && item.layer < 0) {
+      continue;
+    }
+    if (kind) {
+      prompts.push({
+        kind,
+        ownerName: item.ownerName,
+        windowTitle: item.windowTitle,
+        pid: item.pid,
+        bounds: item.bounds,
+        buttons: [],
+        requiresElevatedBackend: true,
+      });
+    }
+  }
+
+  const hasAuthPrompt = prompts.some(
+    (p) => p.kind === "security-agent" || p.kind === "keychain",
+  );
+  if (!hasAuthPrompt) {
+    const topmostDialog = windows.find((w) => {
+      const alpha = w.alpha ?? 1;
+      return (
+        w.onScreen &&
+        w.layer >= 0 &&
+        w.layer < 20 &&
+        alpha > 0 &&
+        !CHROME_OWNERS.has(w.ownerName) &&
+        w.bounds.width > 80 &&
+        w.bounds.height > 40
+      );
+    });
+    if (topmostDialog && topmostDialog.bounds.width <= 900 && topmostDialog.bounds.height <= 800) {
+      const top = topmostDialog.bounds;
+      const hosted = windows.some((w) => {
+        const alpha = w.alpha ?? 1;
+        const b = w.bounds;
+        if (!w.ownerName.startsWith("LocalAuthenticationRemoteServic") || alpha <= 0) {
+          return false;
+        }
+        if (b.width < 80 || b.height < 20) return false;
+        if (b.x === 0 && b.width === 500 && b.height === 500) return false;
+        return (
+          b.x >= top.x - 4 &&
+          b.y >= top.y - 4 &&
+          b.x + b.width <= top.x + top.width + 4 &&
+          b.y + b.height <= top.y + top.height + 4
+        );
+      });
+      if (hosted) {
+        prompts.push({
+          kind: "security-agent",
+          ownerName: "LocalAuthenticationRemoteService",
+          windowTitle: topmostDialog.windowTitle || topmostDialog.ownerName,
+          pid: topmostDialog.pid,
+          bounds: top,
+          buttons: [],
+          requiresElevatedBackend: true,
+        });
+      }
+    }
+  }
+
+  return prompts;
+}
+
 export async function inspectActivePrompts(
   exec: TargetExecutor,
+  opts: { includeButtons?: boolean } = {},
 ): Promise<PromptInspectionResult> {
   const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
+  const helperArgs =
+    opts.includeButtons === false ? ["inspect-prompts", "--no-buttons"] : ["inspect-prompts"];
 
   // 1. Prefer native Swift helper (`t3nokvm-macos inspect-prompts`) if installed (includes AXUIElement buttons)
-  const helperRes = await exec.execShell(
-    `if [ -x ${shellQuote(helperPath)} ]; then ${shellQuote(helperPath)} inspect-prompts; fi`,
-    { timeoutMs: 8000 },
-  );
-  if (helperRes.exitCode === 0 && helperRes.stdout.trim().startsWith("{")) {
+  let helperOut = "";
+  let helperExit = 127;
+  if (exec.target.mode === "local" && isAbsolute(helperPath)) {
+    if (isLocalExecutable(helperPath)) {
+      try {
+        const helperRes = await exec.execBinary(helperPath, helperArgs, { timeoutMs: 8000 });
+        helperOut = helperRes.stdout;
+        helperExit = helperRes.exitCode;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "EACCES") {
+          throw err;
+        }
+      }
+    }
+  } else {
+    const flagStr = opts.includeButtons === false ? " --no-buttons" : "";
+    const helperRes = await exec.execShell(
+      `if [ -x ${shellQuote(helperPath)} ]; then ${shellQuote(helperPath)} inspect-prompts${flagStr}; fi`,
+      { timeoutMs: 8000 },
+    );
+    helperOut = helperRes.stdout;
+    helperExit = helperRes.exitCode;
+  }
+
+  if (helperExit === 0 && helperOut.trim().startsWith("{")) {
     try {
-      const parsed = JSON.parse(helperRes.stdout) as Partial<PromptInspectionResult>;
+      const parsed = JSON.parse(helperOut) as Partial<PromptInspectionResult>;
       if (Array.isArray(parsed.prompts)) {
         const available = parsed.available !== false;
         return {
@@ -200,32 +320,7 @@ export async function inspectActivePrompts(
     };
   }
 
-  const prompts: DetectedPrompt[] = [];
-  const windows = raw as ListedWindow[];
-  const privacyPage = findVisiblePrivacyPage(windows);
-  for (const item of windows) {
-    let kind: DetectedPrompt["kind"] | null = null;
-    if (item === privacyPage) kind = "system-settings-privacy";
-    else if (item.onScreen) kind = PROTECTED_OWNERS[item.ownerName] ?? null;
-    if (kind === "security-agent" && /keychain/i.test(item.windowTitle)) {
-      kind = "keychain";
-    }
-    // Ignore background loginwindow wallpaper layers (layer < 0)
-    if (kind === "loginwindow" && item.layer < 0) {
-      continue;
-    }
-    if (kind) {
-      prompts.push({
-        kind,
-        ownerName: item.ownerName,
-        windowTitle: item.windowTitle,
-        pid: item.pid,
-        bounds: item.bounds,
-        buttons: [],
-        requiresElevatedBackend: true,
-      });
-    }
-  }
+  const prompts = classifyListedWindows(raw as ListedWindow[]);
 
   return {
     source: "window-list",
@@ -262,10 +357,14 @@ export async function inspectPromptPositions(exec: TargetExecutor): Promise<Prom
  */
 export async function detectProtectedPrompts(
   exec: TargetExecutor,
-  inspector: (exec: TargetExecutor) => Promise<PromptInspectionResult> = inspectActivePrompts,
+  inspector: (
+    exec: TargetExecutor,
+    opts?: { includeButtons?: boolean },
+  ) => Promise<PromptInspectionResult> = inspectActivePrompts,
+  opts?: { includeButtons?: boolean },
 ): Promise<ProtectedPromptDetection> {
   try {
-    const inspection = await inspector(exec);
+    const inspection = await inspector(exec, opts);
     if (!inspection || inspection.available !== true) {
       return {
         protectedActive: true,
@@ -330,6 +429,7 @@ const PROTECTED_AUTH_IDENTIFIERS = new Set([
   "com.apple.CoreServicesUIAgent",
   "com.apple.UserNotificationCenter",
   "com.apple.LocalAuthenticationUIAgent",
+  "com.apple.LocalAuthenticationRemoteService",
   "com.apple.CoreAuthUI",
   "com.apple.AuthenticationServicesAgent",
 ]);

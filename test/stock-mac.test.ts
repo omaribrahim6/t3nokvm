@@ -4,7 +4,12 @@ import { TargetConfigSchema } from "../src/config/schema.js";
 import { getLogicalDisplaySize } from "../src/macos/backends.js";
 import { pullMacClipboard, pushMacClipboard } from "../src/macos/clipboard.js";
 import { inspectMacHealth, recoverMacServices } from "../src/macos/health.js";
-import { detectProtectedPrompts, inspectActivePrompts, type ListedWindow } from "../src/macos/prompts.js";
+import {
+  classifyListedWindows,
+  detectProtectedPrompts,
+  inspectActivePrompts,
+  type ListedWindow,
+} from "../src/macos/prompts.js";
 import type { ExecResult } from "../src/transport/ssh.js";
 import { TargetExecutor, withDeadline } from "../src/transport/target.js";
 
@@ -68,6 +73,48 @@ describe("Macs without the helper or Xcode Command Line Tools", () => {
     expect(await kinds([settings(false), privacyPage()])).toEqual([]);
     // Newer windows of ordinary apps do not lift the protection.
     expect(await kinds([settings(), privacyPage(), app("TextEdit")])).toEqual(showing);
+  });
+
+  it("passes --no-buttons to the native helper when includeButtons is false", async () => {
+    const { exec, scripts } = stockMac();
+    await inspectActivePrompts(exec, { includeButtons: false });
+    expect(scripts[0]).toContain("inspect-prompts --no-buttons");
+  });
+
+  it("detects hosted LocalAuthenticationRemoteService sheets inside the topmost dialog", () => {
+    const dialog: ListedWindow = {
+      number: 10,
+      onScreen: true,
+      ownerName: "System Settings",
+      ownerPath: "/System/Applications/System Settings.app/Contents/MacOS/System Settings",
+      windowTitle: "Use Password",
+      pid: 100,
+      layer: 0,
+      alpha: 1,
+      bounds: { x: 400, y: 200, width: 420, height: 260 },
+    };
+    const remoteAuth: ListedWindow = {
+      number: 11,
+      onScreen: false,
+      ownerName: "LocalAuthenticationRemoteServic",
+      ownerPath: "/System/Library/Frameworks/LocalAuthentication.framework/Support/LocalAuthenticationRemoteService.xpc",
+      windowTitle: "",
+      pid: 101,
+      layer: 0,
+      alpha: 1,
+      bounds: { x: 420, y: 240, width: 380, height: 180 },
+    };
+    const staleBackground: ListedWindow = {
+      ...remoteAuth,
+      number: 12,
+      bounds: { x: 0, y: 0, width: 500, height: 500 },
+    };
+
+    expect(classifyListedWindows([dialog, remoteAuth]).map((p) => [p.kind, p.ownerName])).toEqual([
+      ["security-agent", "LocalAuthenticationRemoteService"],
+    ]);
+    expect(classifyListedWindows([dialog, staleBackground])).toEqual([]);
+    expect(classifyListedWindows([{ ...dialog, onScreen: false }, remoteAuth])).toEqual([]);
   });
 
   it("never runs the python3 or swift stubs, which open an install dialog on the Mac", async () => {
