@@ -1,9 +1,22 @@
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { afterEach, describe, expect, it } from "vitest";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { executePowerCycle } from "../src/power/provider.js";
 
+const state = vi.hoisted(() => ({ dir: "" }));
+vi.mock("../src/config/store.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/config/store.js")>()),
+  getStateDir: () => state.dir,
+}));
+
 let server: Server | null = null;
+beforeEach(() => {
+  state.dir = mkdtempSync(join(tmpdir(), "t3nokvm-power-test-"));
+});
 afterEach(async () => {
+  rmSync(state.dir, { recursive: true, force: true });
   if (server) {
     await new Promise<void>((resolve) => server!.close(() => resolve()));
     server = null;
@@ -40,6 +53,7 @@ describe("Optional smart-plug power cycle providers", () => {
     expect(requests.length).toBe(1);
     expect(requests[0]!.url).toBe("/rpc/Switch.Set");
     expect(JSON.parse(requests[0]!.body)).toEqual({ id: 0, on: false, toggle_after: 6 });
+    expect(existsSync(join(state.dir, "power-cooldowns.json"))).toBe(true);
 
     // Immediate retry must be blocked by cooldown interlock
     await expect(

@@ -1,5 +1,5 @@
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { getFileVaultStatus } from "../macos/filevault.js";
 import { inspectMacHealth, recoverMacServices } from "../macos/health.js";
 import { getKeychainStatus, unlockKeychain } from "../macos/keychain.js";
@@ -96,7 +96,8 @@ export async function runMacVerificationSuite(
   options: RunVerifyOptions,
 ): Promise<{ report: VerificationReport; jsonPath: string; markdownPath: string }> {
   const selectedIds = resolveVerificationScenarioIds(options.scenarioIds);
-  mkdirSync(options.outputDir, { recursive: true, mode: 0o700 });
+  mkdirSync(dirname(options.outputDir), { recursive: true, mode: 0o700 });
+  mkdirSync(options.outputDir, { mode: 0o700 });
   const health = await inspectMacHealth(exec);
   const filter = new Set(selectedIds);
   const results: ScenarioResult[] = [];
@@ -354,13 +355,18 @@ export async function runMacVerificationSuite(
           "/System/Library/CoreServices/Menu\\ Extras/User.menu/Contents/Resources/CGSession -suspend || pmset displaysleepnow",
           { timeoutMs: 8000 },
         );
-        await new Promise((r) => setTimeout(r, 2500));
-        const lockedHealth = await inspectMacHealth(exec);
-        const lockCap = await captureScreenshot(exec, false);
+        let lockedHealth: Awaited<ReturnType<typeof inspectMacHealth>>;
+        let lockCap: Awaited<ReturnType<typeof captureScreenshot>>;
+        let unlockAction: Awaited<ReturnType<typeof performBrokeredUnlock>>;
         const lockPng = join(options.outputDir, "06-lock-screen.png");
-        writeArtifact(lockPng, Buffer.from(lockCap.pngBase64, "base64"));
-
-        const unlockAction = await performBrokeredUnlock(exec, { wakeDisplay: true });
+        try {
+          await new Promise((r) => setTimeout(r, 2500));
+          lockedHealth = await inspectMacHealth(exec);
+          lockCap = await captureScreenshot(exec, false);
+          writeArtifact(lockPng, Buffer.from(lockCap.pngBase64, "base64"));
+        } finally {
+          unlockAction = await performBrokeredUnlock(exec, { wakeDisplay: true });
+        }
         await new Promise((r) => setTimeout(r, 2500));
         const unlockedHealth = await inspectMacHealth(exec);
         const unlockedKc = await getKeychainStatus(exec);

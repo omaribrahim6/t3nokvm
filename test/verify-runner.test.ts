@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { TargetConfigSchema } from "../src/config/schema.js";
 import type { TargetExecutor } from "../src/transport/target.js";
 import {
@@ -18,6 +18,8 @@ function makeTempDir(): string {
   return dir;
 }
 afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
@@ -187,4 +189,92 @@ describe("runMacVerificationSuite SecurityAgent scenario", () => {
     expect(scripts.filter((s) => s.includes('launchctl bootstrap "gui/$(id -u)"'))).toHaveLength(2);
     expect(scripts.filter((s) => s.includes('launchctl bootout "gui/$(id -u)/'))).toHaveLength(2);
   });
+
+  it("rejects an existing output directory before inspecting the target Mac", async () => {
+    const existingDir = makeTempDir();
+    const execShell = vi.fn(async () => ({ stdout: "HOST=mac\n", stderr: "", exitCode: 0 }));
+    const exec = {
+      target: TargetConfigSchema.parse({ id: "mac", mode: "ssh", host: "10.0.0.7" }),
+      execShell,
+    } as unknown as TargetExecutor;
+
+    await expect(
+      runMacVerificationSuite(exec, {
+        outputDir: existingDir,
+        scenarioIds: ["pboard-hang-immunity-and-recovery"],
+      }),
+    ).rejects.toMatchObject({ code: "EEXIST" });
+    expect(execShell).not.toHaveBeenCalled();
+  });
+
+  it.each(["capture", "write"] as const)(
+    "still attempts brokered unlock when lock screen screenshot %s fails",
+    async (failure) => {
+      const secretDir = makeTempDir();
+      const secretPath = join(secretDir, "pw");
+      writeFileSync(secretPath, "hunter2\n", { mode: 0o600 });
+      const outputDir = join(makeTempDir(), "lock-out");
+
+      const typed: string[] = [];
+      let locked = false;
+      const exec = {
+        target: TargetConfigSchema.parse({
+          id: "mac",
+          mode: "ssh",
+          host: "10.0.0.7",
+          preferredBackend: "rfb",
+          loginPasswordRef: { source: "file", path: secretPath },
+        }),
+        execShell: async (script: string) => {
+          if (script.includes("CGSession -suspend")) {
+            locked = true;
+            return { stdout: "", stderr: "", exitCode: 0 };
+          }
+          if (script.includes('echo "HOST=')) {
+            return {
+              stdout: `HOST=mac\nVER=15.7\nARCH=arm64\nSCREEN_LOCKED=${locked}\nRESTORE_STATE=0\n`,
+              stderr: "",
+              exitCode: 0,
+            };
+          }
+          if (script.includes("CGSSessionScreenIsLocked")) {
+            return { stdout: `${locked}\n`, stderr: "", exitCode: 0 };
+          }
+          return { stdout: "", stderr: "", exitCode: 0 };
+        },
+        withRfb: async <T>(fn: (client: unknown) => Promise<T>) =>
+          fn({
+            captureRawFrame: async () => {
+              if (failure === "capture") throw new Error("capture failed");
+              writeFileSync(join(outputDir, "06-lock-screen.png"), "occupied");
+              return { width: 1, height: 1, displays: [], rgba: Buffer.alloc(4), desktopName: "Mac" };
+            },
+            waitUntilInputWorks: async () => undefined,
+            typeText: async (text: string) => {
+              typed.push(text);
+              locked = false;
+            },
+            pressShortcut: async () => undefined,
+            confirmInput: async () => undefined,
+          }),
+      } as unknown as TargetExecutor;
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      let done = false;
+      const run = runMacVerificationSuite(exec, {
+        outputDir,
+        includeDestructive: true,
+        scenarioIds: ["lock-screen-capture-and-unlock"],
+      }).finally(() => {
+        done = true;
+      });
+      while (!done) {
+        await vi.advanceTimersByTimeAsync(1000);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      const { report } = await run;
+      expect(typed).toEqual(["hunter2"]);
+      expect(report.results[0]?.status).toBe("fail");
+    },
+  );
 });
