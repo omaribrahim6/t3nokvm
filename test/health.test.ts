@@ -90,5 +90,6 @@ describe("inspectMacHealth", () => {
     expect(await isScreenLocked(fakeExec({ stdout: "SCREEN_LOCKED=unknown\n", stderr: "", exitCode: 0 }).exec)).toBeNull();
     expect(await isScreenLocked(fakeExec({ stdout: "welcome from profile\nSCREEN_LOCKED=true\n", stderr: "", exitCode: 0 }).exec)).toBe(true);
     expect(await isScreenLocked(fakeExec({ stdout: "welcome from profile\nSCREEN_LOCKED=false\n", stderr: "", exitCode: 0 }).exec)).toBe(false);
+    expect(await isScreenLocked(fakeExec({ stdout: "welcomeSCREEN_LOCKED=false\n", stderr: "", exitCode: 0 }).exec)).toBe(false);
   });
 });
