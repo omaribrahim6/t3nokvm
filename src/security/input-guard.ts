@@ -45,7 +45,7 @@ export async function enforceInputGuard(
   }
 
   const [promptCheck, focusCheck] = await Promise.all([
-    detectProtectedPrompts(exec, ctx.inspectPrompts),
+    detectProtectedPrompts(exec, ctx.inspectPrompts, { includeButtons: false }),
     (ctx.inspectFocus ?? defaultInspectFocus)(exec).then(
       (result) => ({ result, error: undefined }),
       (err: unknown) => ({ result: null, error: err instanceof Error ? err.message : String(err) }),

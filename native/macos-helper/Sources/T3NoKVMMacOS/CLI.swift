@@ -29,7 +29,8 @@ struct T3NoKVMMacOSMain {
                 emitJSON(payload)
 
             case "inspect-prompts":
-                let payload = AccessibilityInspector.inspect()
+                let includeButtons = !args.contains("--no-buttons")
+                let payload = AccessibilityInspector.inspect(includeButtons: includeButtons)
                 emitJSON(payload)
 
             case "inspect-focus":

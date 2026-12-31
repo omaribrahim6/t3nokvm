@@ -1,7 +1,7 @@
 import type { TargetConfig } from "../config/schema.js";
 import { runAsAdmin } from "./admin.js";
-import { SCREEN_LOCKED_TEST } from "./session.js";
-import { shellQuote, withDeadline, type TargetExecutor } from "../transport/target.js";
+import { SCREEN_LOCK_STATE } from "./session.js";
+import { isLocalExecutable, shellQuote, withDeadline, type TargetExecutor } from "../transport/target.js";
 
 export interface MacHealthReport {
   hostname: string;
@@ -35,24 +35,35 @@ function sshFailureAdvice(target: TargetConfig, stderr: string): string {
 export async function inspectMacHealth(exec: TargetExecutor): Promise<MacHealthReport> {
   const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
   const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
-  const rfbPort = Math.trunc(exec.target.rfbPort);
+  const rfbPort =
+    Number.isInteger(exec.target.rfbPort) &&
+    exec.target.rfbPort > 0 &&
+    exec.target.rfbPort <= 65535
+      ? exec.target.rfbPort
+      : 5900;
 
-  const script = [
+  const commands = [
     'echo "HOST=$(scutil --get ComputerName 2>/dev/null || hostname)"',
     'echo "VER=$(sw_vers -productVersion 2>/dev/null || echo unknown)"',
     'echo "ARCH=$(uname -m)"',
     'echo "CONSOLE_USER=$(stat -f %Su /dev/console 2>/dev/null || echo unknown)"',
     'if pgrep -x screensharingd >/dev/null 2>&1 || launchctl print system/com.apple.screensharing >/dev/null 2>&1; then echo "SS_RUNNING=true"; else echo "SS_RUNNING=false"; fi',
-    `if lsof -nP -iTCP:${rfbPort} -sTCP:LISTEN >/dev/null 2>&1 || nc -z 127.0.0.1 ${rfbPort} >/dev/null 2>&1; then echo "RFB_LISTEN=true"; else echo "RFB_LISTEN=false"; fi`,
+    // Passive netstat check works non-root on root-owned launchd sockets without opening TCP connections; fall back to nc if netstat is unavailable.
+    `if command -v netstat >/dev/null 2>&1 && NS_OUT=$(netstat -an -p tcp 2>/dev/null); then if printf '%s\\n' "$NS_OUT" | awk '$6 == "LISTEN" && $4 ~ /[.:]${rfbPort}$/ {found=1; exit 0} END {exit !found}'; then echo "RFB_LISTEN=true"; else echo "RFB_LISTEN=false"; fi; elif nc -z 127.0.0.1 ${rfbPort} >/dev/null 2>&1; then echo "RFB_LISTEN=true"; else echo "RFB_LISTEN=false"; fi`,
     'PBPID=$(pgrep -x pboard | head -n 1 || true); echo "PBOARD_PID=$PBPID"',
     // Probe pboard with a short timeout so a hung pboard is detected immediately without wedging!
     `if ${withDeadline(2, "pbpaste >/dev/null")}; then echo "PBOARD_OK=true"; else echo "PBOARD_OK=false"; fi`,
     'echo "RESTORE_STATE=$(defaults read /Library/Preferences/com.apple.RemoteManagement RestoreMachineState 2>/dev/null || echo unset)"',
     'if systemextensionsctl list 2>/dev/null | grep -q "Karabiner-DriverKit-VirtualHIDDevice.*activated enabled"; then echo "KARABINER_ACTIVE=true"; else echo "KARABINER_ACTIVE=false"; fi',
-    `if [ -x ${shellQuote(helperPath)} ]; then echo "HELPER_OK=true"; else echo "HELPER_OK=false"; fi`,
-    `if [ -x ${shellQuote(vhidPath)} ]; then echo "VHID_OK=true"; else echo "VHID_OK=false"; fi`,
-    `if ${SCREEN_LOCKED_TEST}; then echo "SCREEN_LOCKED=true"; else echo "SCREEN_LOCKED=false"; fi`,
-  ].join("; ");
+    `echo "SCREEN_LOCKED=$(${SCREEN_LOCK_STATE})"`,
+  ];
+  if (exec.target.mode !== "local") {
+    commands.push(
+      `if [ -x ${shellQuote(helperPath)} ]; then echo "HELPER_OK=true"; else echo "HELPER_OK=false"; fi`,
+      `if [ -x ${shellQuote(vhidPath)} ]; then echo "VHID_OK=true"; else echo "VHID_OK=false"; fi`,
+    );
+  }
+  const script = commands.join("; ");
 
   const res = await exec.execShell(script, { timeoutMs: 12000 });
   const kv = new Map<string, string>();
@@ -75,8 +86,10 @@ export async function inspectMacHealth(exec: TargetExecutor): Promise<MacHealthR
   const pboardPid = /^\d+$/.test(pboardPidRaw) ? Number.parseInt(pboardPidRaw, 10) : null;
   const restoreMachineState = kv.get("RESTORE_STATE") ?? "unset";
   const karabinerDriverActive = kv.get("KARABINER_ACTIVE") === "true";
-  const macosHelperAvailable = kv.get("HELPER_OK") === "true";
-  const vhidHelperAvailable = kv.get("VHID_OK") === "true";
+  const macosHelperAvailable =
+    exec.target.mode === "local" ? isLocalExecutable(helperPath) : kv.get("HELPER_OK") === "true";
+  const vhidHelperAvailable =
+    exec.target.mode === "local" ? isLocalExecutable(vhidPath) : kv.get("VHID_OK") === "true";
   const screenLockedRaw = kv.get("SCREEN_LOCKED");
   const screenLocked =
     screenLockedRaw === "true" ? true : screenLockedRaw === "false" ? false : null;
@@ -123,12 +136,11 @@ export function relocksOnDisconnect(health: Pick<MacHealthReport, "restoreMachin
 
 /** Null when the lock state cannot be read. */
 export async function isScreenLocked(exec: TargetExecutor): Promise<boolean | null> {
-  const res = await exec.execShell(
-    `if ${SCREEN_LOCKED_TEST}; then echo LOCKED; else echo UNLOCKED; fi`,
-    { timeoutMs: 5000 },
-  );
-  if (res.stdout.includes("UNLOCKED")) return false;
-  return res.stdout.includes("LOCKED") ? true : null;
+  const res = await exec.execShell(`printf '\\nSCREEN_LOCKED=%s\\n' "$(${SCREEN_LOCK_STATE})"`, {
+    timeoutMs: 5000,
+  });
+  const val = /SCREEN_LOCKED=(true|false)$/m.exec(res.stdout)?.[1];
+  return val === undefined ? null : val === "true";
 }
 
 export interface ServiceRecoveryResult {

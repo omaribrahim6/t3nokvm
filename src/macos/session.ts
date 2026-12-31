@@ -13,3 +13,6 @@ export const SECURE_INPUT_PID_COMMAND = `${READ_SESSION}; printf '%s\\n' "$sessi
 
 /** Succeeds while the Lock Screen is showing. */
 export const SCREEN_LOCKED_TEST = `{ ${READ_SESSION}; printf '%s\\n' "$session" | grep -q '"CGSSessionScreenIsLocked"=Yes'; }`;
+
+/** Prints "true" while locked, "false" while unlocked, or "unknown" when no finished login session exists. */
+export const SCREEN_LOCK_STATE = `if ${SCREEN_LOCKED_TEST}; then echo true; elif [ -z "$session" ] || printf '%s' "$session" | grep -q '"kCGSessionLoginDoneKey"=No'; then echo unknown; else echo false; fi`;
