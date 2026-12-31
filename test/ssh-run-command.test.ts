@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { runCommand } from "../src/transport/ssh.js";
+import { TargetConfigSchema } from "../src/config/schema.js";
+import { buildSshBaseArgs, runCommand } from "../src/transport/ssh.js";
+
+describe("buildSshBaseArgs", () => {
+  it("disables SSH ControlMaster multiplexing so tunnels and probes cannot be hijacked", () => {
+    const target = TargetConfigSchema.parse({ id: "mac", mode: "ssh", host: "10.0.0.7", sshUser: "omar" });
+    const args = buildSshBaseArgs(target);
+    expect(args).toContain("ControlMaster=no");
+    expect(args).toContain("ControlPath=none");
+  });
+});
 
 describe("runCommand output handling", () => {
   it("decodes a multibyte character split across stdout chunks", async () => {

@@ -217,7 +217,7 @@ export async function unlockPrebootFileVaultOverSsh(
     "    termios.tcsetattr(slave, termios.TCSANOW, attrs)",
     "except Exception:",
     "    pass",
-    "cmd = ['ssh', '-tt', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10', '-p', sys.argv[1], '--', sys.argv[2]]",
+    "cmd = ['ssh', '-tt', '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10', '-p', sys.argv[1], '--', sys.argv[2]]",
     "proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True, start_new_session=True)",
     "os.close(slave)",
     "buf = b''",
