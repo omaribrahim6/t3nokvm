@@ -179,21 +179,8 @@ export function classifyListedWindows(windows: ListedWindow[]): DetectedPrompt[]
     (p) => p.kind === "security-agent" || p.kind === "keychain",
   );
   if (!hasAuthPrompt) {
-    const topmostDialog = windows.find((w) => {
-      const alpha = w.alpha ?? 1;
-      return (
-        w.onScreen &&
-        w.layer >= 0 &&
-        w.layer < 20 &&
-        alpha > 0 &&
-        !CHROME_OWNERS.has(w.ownerName) &&
-        w.bounds.width > 80 &&
-        w.bounds.height > 40
-      );
-    });
-    if (topmostDialog && topmostDialog.bounds.width <= 900 && topmostDialog.bounds.height <= 800) {
-      const top = topmostDialog.bounds;
-      const hosted = windows.some((w) => {
+    const remoteAuthRects = windows
+      .filter((w) => {
         const alpha = w.alpha ?? 1;
         const b = w.bounds;
         if (!w.ownerName.startsWith("LocalAuthenticationRemoteServic") || alpha <= 0) {
@@ -201,20 +188,42 @@ export function classifyListedWindows(windows: ListedWindow[]): DetectedPrompt[]
         }
         if (b.width < 80 || b.height < 20) return false;
         if (b.x === 0 && b.width === 500 && b.height === 500) return false;
-        return (
-          b.x >= top.x - 4 &&
-          b.y >= top.y - 4 &&
-          b.x + b.width <= top.x + top.width + 4 &&
-          b.y + b.height <= top.y + top.height + 4
+        return true;
+      })
+      .map((w) => w.bounds);
+
+    if (remoteAuthRects.length > 0) {
+      const hostDialog = windows.find((w) => {
+        const alpha = w.alpha ?? 1;
+        const top = w.bounds;
+        if (
+          !w.onScreen ||
+          w.layer < 0 ||
+          w.layer >= 20 ||
+          alpha <= 0 ||
+          CHROME_OWNERS.has(w.ownerName) ||
+          top.width <= 80 ||
+          top.height <= 40 ||
+          top.width > 900 ||
+          top.height > 800
+        ) {
+          return false;
+        }
+        return remoteAuthRects.some(
+          (b) =>
+            b.x >= top.x - 4 &&
+            b.y >= top.y - 4 &&
+            b.x + b.width <= top.x + top.width + 4 &&
+            b.y + b.height <= top.y + top.height + 4,
         );
       });
-      if (hosted) {
+      if (hostDialog) {
         prompts.push({
           kind: "security-agent",
           ownerName: "LocalAuthenticationRemoteService",
-          windowTitle: topmostDialog.windowTitle || topmostDialog.ownerName,
-          pid: topmostDialog.pid,
-          bounds: top,
+          windowTitle: hostDialog.windowTitle || hostDialog.ownerName,
+          pid: hostDialog.pid,
+          bounds: hostDialog.bounds,
           buttons: [],
           requiresElevatedBackend: true,
         });

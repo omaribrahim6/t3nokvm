@@ -263,62 +263,72 @@ enum AccessibilityInspector {
         if !hasAuthPrompt {
             // macOS 26/27 can host System Settings auth sheets via LocalAuthenticationRemoteService.xpc
             // as an NSRemoteView whose owner name truncates at 31 chars and is not marked onscreen.
-            // Verify the remote XPC PID with SecCode before trusting it.
-            let topmostDialog = windowList.first { win in
-                guard win[kCGWindowIsOnscreen as String] as? Bool == true else { return false }
+            // Use .optionOnScreenOnly for reliable front-to-back dialog ordering and verify the
+            // remote XPC PID with SecCode before trusting it.
+            let onscreenWindows =
+                (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]])
+                ?? windowList.filter { $0[kCGWindowIsOnscreen as String] as? Bool == true }
+
+            let hostedRemoteRects: [RectInfo] = windowList.compactMap { win in
                 let owner = win[kCGWindowOwnerName as String] as? String ?? ""
-                let layer = win[kCGWindowLayer as String] as? Int ?? 0
                 let alpha = (win[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
-                guard layer >= 0, layer < 20, alpha > 0, !chromeOwners.contains(owner),
+                let rPid = pid_t(win[kCGWindowOwnerPID as String] as? Int32 ?? 0)
+                guard rPid > 0,
+                      owner.hasPrefix("LocalAuthenticationRemoteServic"),
+                      alpha > 0,
                       let boundsDict = win[kCGWindowBounds as String] as? [String: Any],
+                      let x = (boundsDict["X"] as? NSNumber)?.doubleValue,
+                      let y = (boundsDict["Y"] as? NSNumber)?.doubleValue,
                       let width = (boundsDict["Width"] as? NSNumber)?.doubleValue,
                       let height = (boundsDict["Height"] as? NSNumber)?.doubleValue,
-                      width > 80, height > 40
+                      width >= 80, height >= 20,
+                      !(x == 0 && width == 500 && height == 500)
                 else {
-                    return false
+                    return nil
                 }
-                return true
+                let identity: (verified: Bool, identifier: String?)
+                if let cached = verificationCache[rPid] {
+                    identity = cached
+                } else {
+                    identity = verifyAppleSignedProcess(pid: rPid)
+                    verificationCache[rPid] = identity
+                }
+                guard identity.verified && identity.identifier == "com.apple.LocalAuthenticationRemoteService" else {
+                    return nil
+                }
+                return RectInfo(x: x, y: y, width: width, height: height)
             }
 
-            if let top = topmostDialog,
-               let topBounds = top[kCGWindowBounds as String] as? [String: Any],
-               let topX = (topBounds["X"] as? NSNumber)?.doubleValue,
-               let topY = (topBounds["Y"] as? NSNumber)?.doubleValue,
-               let topWidth = (topBounds["Width"] as? NSNumber)?.doubleValue,
-               let topHeight = (topBounds["Height"] as? NSNumber)?.doubleValue,
-               topWidth <= 900, topHeight <= 800
-            {
-                let hasHostedRemoteAuth = windowList.contains { win in
+            if !hostedRemoteRects.isEmpty {
+                let hostDialog = onscreenWindows.first { win in
                     let owner = win[kCGWindowOwnerName as String] as? String ?? ""
+                    let layer = win[kCGWindowLayer as String] as? Int ?? 0
                     let alpha = (win[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
-                    let rPid = pid_t(win[kCGWindowOwnerPID as String] as? Int32 ?? 0)
-                    guard rPid > 0,
-                          owner.hasPrefix("LocalAuthenticationRemoteServic"),
-                          alpha > 0,
+                    guard layer >= 0, layer < 20, alpha > 0, !chromeOwners.contains(owner),
                           let boundsDict = win[kCGWindowBounds as String] as? [String: Any],
-                          let x = (boundsDict["X"] as? NSNumber)?.doubleValue,
-                          let y = (boundsDict["Y"] as? NSNumber)?.doubleValue,
-                          let width = (boundsDict["Width"] as? NSNumber)?.doubleValue,
-                          let height = (boundsDict["Height"] as? NSNumber)?.doubleValue,
-                          width >= 80, height >= 20,
-                          !(x == 0 && width == 500 && height == 500),
-                          x >= topX - 4, y >= topY - 4,
-                          (x + width) <= (topX + topWidth + 4),
-                          (y + height) <= (topY + topHeight + 4)
+                          let topX = (boundsDict["X"] as? NSNumber)?.doubleValue,
+                          let topY = (boundsDict["Y"] as? NSNumber)?.doubleValue,
+                          let topWidth = (boundsDict["Width"] as? NSNumber)?.doubleValue,
+                          let topHeight = (boundsDict["Height"] as? NSNumber)?.doubleValue,
+                          topWidth > 80, topHeight > 40,
+                          topWidth <= 900, topHeight <= 800
                     else {
                         return false
                     }
-                    let identity: (verified: Bool, identifier: String?)
-                    if let cached = verificationCache[rPid] {
-                        identity = cached
-                    } else {
-                        identity = verifyAppleSignedProcess(pid: rPid)
-                        verificationCache[rPid] = identity
+                    return hostedRemoteRects.contains { r in
+                        r.x >= topX - 4 && r.y >= topY - 4
+                            && (r.x + r.width) <= (topX + topWidth + 4)
+                            && (r.y + r.height) <= (topY + topHeight + 4)
                     }
-                    return identity.verified && identity.identifier == "com.apple.LocalAuthenticationRemoteService"
                 }
 
-                if hasHostedRemoteAuth {
+                if let top = hostDialog,
+                   let topBounds = top[kCGWindowBounds as String] as? [String: Any],
+                   let topX = (topBounds["X"] as? NSNumber)?.doubleValue,
+                   let topY = (topBounds["Y"] as? NSNumber)?.doubleValue,
+                   let topWidth = (topBounds["Width"] as? NSNumber)?.doubleValue,
+                   let topHeight = (topBounds["Height"] as? NSNumber)?.doubleValue
+                {
                     let topOwner = top[kCGWindowOwnerName as String] as? String ?? ""
                     let topTitle = top[kCGWindowName as String] as? String ?? ""
                     let topPid = pid_t(top[kCGWindowOwnerPID as String] as? Int32 ?? 0)
@@ -466,12 +476,13 @@ enum AccessibilityInspector {
         )
     }
 
-    private static let maxVisitedNodes = 500
+    private static let maxVisitedNodes = 2000
 
     private static func collectButtons(for pid: pid_t) -> [PromptButtonInfo] {
         guard AXIsProcessTrusted() else { return [] }
+        // Setting timeout on the system-wide element applies process-wide to child AX calls too.
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 1.5)
         let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 1.5)
         var result: [PromptButtonInfo] = []
         var visited = 0
         walkAX(element: app, depth: 0, maxDepth: 8, visited: &visited, out: &result)

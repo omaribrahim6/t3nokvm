@@ -110,7 +110,33 @@ describe("Macs without the helper or Xcode Command Line Tools", () => {
       bounds: { x: 0, y: 0, width: 500, height: 500 },
     };
 
+    const floating: ListedWindow = {
+      number: 13,
+      onScreen: true,
+      ownerName: "PIPAgent",
+      ownerPath: "/System/Library/CoreServices/PIPAgent.app/Contents/MacOS/PIPAgent",
+      windowTitle: "",
+      pid: 102,
+      layer: 3,
+      alpha: 1,
+      bounds: { x: 20, y: 20, width: 200, height: 120 },
+    };
+    const largeWindow: ListedWindow = {
+      number: 14,
+      onScreen: true,
+      ownerName: "Safari",
+      ownerPath: "/Applications/Safari.app/Contents/MacOS/Safari",
+      windowTitle: "Docs",
+      pid: 103,
+      layer: 0,
+      alpha: 1,
+      bounds: { x: 0, y: 0, width: 1200, height: 900 },
+    };
+
     expect(classifyListedWindows([dialog, remoteAuth]).map((p) => [p.kind, p.ownerName])).toEqual([
+      ["security-agent", "LocalAuthenticationRemoteService"],
+    ]);
+    expect(classifyListedWindows([floating, largeWindow, dialog, remoteAuth]).map((p) => [p.kind, p.ownerName])).toEqual([
       ["security-agent", "LocalAuthenticationRemoteService"],
     ]);
     expect(classifyListedWindows([dialog, staleBackground])).toEqual([]);

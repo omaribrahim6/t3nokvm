@@ -97,7 +97,18 @@ export async function runMacVerificationSuite(
 ): Promise<{ report: VerificationReport; jsonPath: string; markdownPath: string }> {
   const selectedIds = resolveVerificationScenarioIds(options.scenarioIds);
   mkdirSync(dirname(options.outputDir), { recursive: true, mode: 0o700 });
-  mkdirSync(options.outputDir, { mode: 0o700 });
+  try {
+    mkdirSync(options.outputDir, { mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+      const wrapped = new Error(
+        `Verification output directory "${options.outputDir}" already exists. Pass a new --out path.`,
+      ) as NodeJS.ErrnoException;
+      wrapped.code = "EEXIST";
+      throw wrapped;
+    }
+    throw err;
+  }
   const health = await inspectMacHealth(exec);
   const filter = new Set(selectedIds);
   const results: ScenarioResult[] = [];
@@ -351,22 +362,43 @@ export async function runMacVerificationSuite(
       });
     } else {
       try {
-        await exec.execShell(
-          "/System/Library/CoreServices/Menu\\ Extras/User.menu/Contents/Resources/CGSession -suspend || pmset displaysleepnow",
-          { timeoutMs: 8000 },
-        );
-        let lockedHealth: Awaited<ReturnType<typeof inspectMacHealth>>;
-        let lockCap: Awaited<ReturnType<typeof captureScreenshot>>;
+        let captured:
+          | {
+              lockedHealth: Awaited<ReturnType<typeof inspectMacHealth>>;
+              lockCap: Awaited<ReturnType<typeof captureScreenshot>>;
+            }
+          | undefined;
         let unlockAction: Awaited<ReturnType<typeof performBrokeredUnlock>>;
+        let captureError: unknown;
         const lockPng = join(options.outputDir, "06-lock-screen.png");
         try {
+          await exec.execShell(
+            "/System/Library/CoreServices/Menu\\ Extras/User.menu/Contents/Resources/CGSession -suspend || pmset displaysleepnow",
+            { timeoutMs: 8000 },
+          );
           await new Promise((r) => setTimeout(r, 2500));
-          lockedHealth = await inspectMacHealth(exec);
-          lockCap = await captureScreenshot(exec, false);
+          const lockedHealth = await inspectMacHealth(exec);
+          const lockCap = await captureScreenshot(exec, false);
           writeArtifact(lockPng, Buffer.from(lockCap.pngBase64, "base64"));
+          captured = { lockedHealth, lockCap };
+        } catch (err) {
+          captureError = err;
         } finally {
-          unlockAction = await performBrokeredUnlock(exec, { wakeDisplay: true });
+          try {
+            unlockAction = await performBrokeredUnlock(exec, { wakeDisplay: true });
+          } catch (unlockErr) {
+            if (captureError !== undefined) {
+              throw new Error(
+                `${captureError instanceof Error ? captureError.message : String(captureError)}; recovery unlock also failed: ${unlockErr instanceof Error ? unlockErr.message : String(unlockErr)}`,
+              );
+            }
+            throw unlockErr;
+          }
         }
+        if (captureError !== undefined || !captured) {
+          throw captureError ?? new Error("Lock screen capture did not complete.");
+        }
+        const { lockedHealth, lockCap } = captured;
         await new Promise((r) => setTimeout(r, 2500));
         const unlockedHealth = await inspectMacHealth(exec);
         const unlockedKc = await getKeychainStatus(exec);

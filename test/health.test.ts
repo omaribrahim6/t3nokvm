@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import { TargetConfigSchema } from "../src/config/schema.js";
 import { inspectMacHealth, isScreenLocked } from "../src/macos/health.js";
@@ -50,7 +51,35 @@ describe("inspectMacHealth", () => {
     expect(report.issues.join("\n")).toContain("TCP 5901");
   });
 
-  it("treats unknown screen lock state as null instead of unlocked", async () => {
+  it.skipIf(process.platform === "win32")(
+    "matches macOS netstat tcp4/tcp6/tcp46 LISTEN rows for the exact port only",
+    async () => {
+      const { exec, scripts } = fakeExec(
+        { stdout: "HOST=mac\nRFB_LISTEN=true\nPBOARD_OK=true\n", stderr: "", exitCode: 0 },
+        5900,
+      );
+      await inspectMacHealth(exec);
+      const rfbProbe = scripts[0]!.match(
+        /if command -v netstat[\s\S]*?nc -z 127\.0\.0\.1 5900[\s\S]*?echo "RFB_LISTEN=false"; fi/,
+      )?.[0];
+      expect(rfbProbe).toBeTruthy();
+
+      const runProbe = (netstatOutput: string) =>
+        spawnSync("/bin/sh", ["-c", `netstat() { printf '%s\\n' "$NETSTAT_OUT"; }; ${rfbProbe}`], {
+          encoding: "utf8",
+          env: { ...process.env, NETSTAT_OUT: netstatOutput },
+        }).stdout.trim();
+
+      expect(runProbe("tcp4       0      0  *.5900                 *.*                    LISTEN")).toBe("RFB_LISTEN=true");
+      expect(runProbe("tcp6       0      0  ::1.5900               *.*                    LISTEN")).toBe("RFB_LISTEN=true");
+      expect(runProbe("tcp46      0      0  *.5900                 *.*                    LISTEN")).toBe("RFB_LISTEN=true");
+      expect(runProbe("tcp4       0      0  127.0.0.1:5900         *.*                    LISTEN")).toBe("RFB_LISTEN=true");
+      expect(runProbe("tcp4       0      0  *.15900                *.*                    LISTEN")).toBe("RFB_LISTEN=false");
+      expect(runProbe("tcp4       0      0  127.0.0.1.5900         127.0.0.1.54321        ESTABLISHED")).toBe("RFB_LISTEN=false");
+    },
+  );
+
+  it("treats unknown screen lock state as null and tolerates noisy login shell output", async () => {
     const { exec } = fakeExec({
       stdout: "HOST=mac\nRFB_LISTEN=true\nPBOARD_OK=true\nSCREEN_LOCKED=unknown\n",
       stderr: "",
@@ -58,8 +87,8 @@ describe("inspectMacHealth", () => {
     });
     const report = await inspectMacHealth(exec);
     expect(report.screenLocked).toBeNull();
-    expect(await isScreenLocked(fakeExec({ stdout: "unknown\n", stderr: "", exitCode: 0 }).exec)).toBeNull();
-    expect(await isScreenLocked(fakeExec({ stdout: "true\n", stderr: "", exitCode: 0 }).exec)).toBe(true);
-    expect(await isScreenLocked(fakeExec({ stdout: "false\n", stderr: "", exitCode: 0 }).exec)).toBe(false);
+    expect(await isScreenLocked(fakeExec({ stdout: "SCREEN_LOCKED=unknown\n", stderr: "", exitCode: 0 }).exec)).toBeNull();
+    expect(await isScreenLocked(fakeExec({ stdout: "welcome from profile\nSCREEN_LOCKED=true\n", stderr: "", exitCode: 0 }).exec)).toBe(true);
+    expect(await isScreenLocked(fakeExec({ stdout: "welcome from profile\nSCREEN_LOCKED=false\n", stderr: "", exitCode: 0 }).exec)).toBe(false);
   });
 });

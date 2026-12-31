@@ -203,12 +203,12 @@ describe("runMacVerificationSuite SecurityAgent scenario", () => {
         outputDir: existingDir,
         scenarioIds: ["pboard-hang-immunity-and-recovery"],
       }),
-    ).rejects.toMatchObject({ code: "EEXIST" });
+    ).rejects.toMatchObject({ code: "EEXIST", message: expect.stringMatching(/already exists/) });
     expect(execShell).not.toHaveBeenCalled();
   });
 
-  it.each(["capture", "write"] as const)(
-    "still attempts brokered unlock when lock screen screenshot %s fails",
+  it.each(["suspend", "capture", "write"] as const)(
+    "still attempts brokered unlock when lock screen %s fails",
     async (failure) => {
       const secretDir = makeTempDir();
       const secretPath = join(secretDir, "pw");
@@ -228,6 +228,7 @@ describe("runMacVerificationSuite SecurityAgent scenario", () => {
         execShell: async (script: string) => {
           if (script.includes("CGSession -suspend")) {
             locked = true;
+            if (failure === "suspend") throw new Error("ssh timed out after suspend");
             return { stdout: "", stderr: "", exitCode: 0 };
           }
           if (script.includes('echo "HOST=')) {
@@ -238,7 +239,7 @@ describe("runMacVerificationSuite SecurityAgent scenario", () => {
             };
           }
           if (script.includes("CGSSessionScreenIsLocked")) {
-            return { stdout: `${locked}\n`, stderr: "", exitCode: 0 };
+            return { stdout: `SCREEN_LOCKED=${locked}\n`, stderr: "", exitCode: 0 };
           }
           return { stdout: "", stderr: "", exitCode: 0 };
         },
@@ -277,4 +278,63 @@ describe("runMacVerificationSuite SecurityAgent scenario", () => {
       expect(report.results[0]?.status).toBe("fail");
     },
   );
+
+  it("preserves both capture and recovery unlock errors when both fail", async () => {
+    const secretDir = makeTempDir();
+    const secretPath = join(secretDir, "pw");
+    writeFileSync(secretPath, "hunter2\n", { mode: 0o600 });
+    const outputDir = join(makeTempDir(), "lock-both-fail");
+
+    let locked = false;
+    const exec = {
+      target: TargetConfigSchema.parse({
+        id: "mac",
+        mode: "ssh",
+        host: "10.0.0.7",
+        preferredBackend: "rfb",
+        loginPasswordRef: { source: "file", path: secretPath },
+      }),
+      execShell: async (script: string) => {
+        if (script.includes("CGSession -suspend")) {
+          locked = true;
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        if (script.includes('echo "HOST=')) {
+          return {
+            stdout: `HOST=mac\nVER=15.7\nARCH=arm64\nSCREEN_LOCKED=${locked}\nRESTORE_STATE=0\n`,
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+      withRfb: async <T>(fn: (client: unknown) => Promise<T>) =>
+        fn({
+          captureRawFrame: async () => {
+            throw new Error("capture boom");
+          },
+          waitUntilInputWorks: async () => {
+            throw new Error("unlock boom");
+          },
+        }),
+    } as unknown as TargetExecutor;
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    let done = false;
+    const run = runMacVerificationSuite(exec, {
+      outputDir,
+      includeDestructive: true,
+      scenarioIds: ["lock-screen-capture-and-unlock"],
+    }).finally(() => {
+      done = true;
+    });
+    while (!done) {
+      await vi.advanceTimersByTimeAsync(1000);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    const { report } = await run;
+    expect(report.results[0]?.status).toBe("fail");
+    expect(report.results[0]?.evidence).toContain("capture boom");
+    expect(report.results[0]?.evidence).toContain("unlock boom");
+  });
 });

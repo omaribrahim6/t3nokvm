@@ -136,9 +136,11 @@ export function relocksOnDisconnect(health: Pick<MacHealthReport, "restoreMachin
 
 /** Null when the lock state cannot be read. */
 export async function isScreenLocked(exec: TargetExecutor): Promise<boolean | null> {
-  const res = await exec.execShell(SCREEN_LOCK_STATE, { timeoutMs: 5000 });
-  const val = res.stdout.trim();
-  return val === "true" ? true : val === "false" ? false : null;
+  const res = await exec.execShell(`echo "SCREEN_LOCKED=$(${SCREEN_LOCK_STATE})"`, {
+    timeoutMs: 5000,
+  });
+  const val = /^SCREEN_LOCKED=(true|false)$/m.exec(res.stdout)?.[1];
+  return val === undefined ? null : val === "true";
 }
 
 export interface ServiceRecoveryResult {
