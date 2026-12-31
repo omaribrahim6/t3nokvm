@@ -1,4 +1,6 @@
+import { accessSync, constants, statSync } from "node:fs";
 import { userInfo } from "node:os";
+import { isAbsolute } from "node:path";
 import type { TargetConfig } from "../config/schema.js";
 import { RfbClient } from "../rfb/client.js";
 import { resolveSecret } from "../security/secrets.js";
@@ -9,6 +11,24 @@ import {
   type ExecResult,
   type ManagedSshTunnel,
 } from "./ssh.js";
+
+export function isLocalExecutable(filePath: string): boolean {
+  try {
+    if (!statSync(filePath).isFile()) return false;
+    accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isLocalSocket(filePath: string): boolean {
+  try {
+    return statSync(filePath).isSocket();
+  } catch {
+    return false;
+  }
+}
 
 export function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, "'\\''")}'`;
@@ -199,6 +219,27 @@ export class TargetExecutor {
       );
     }
     return runCommand("/bin/sh", [shellFlag, script], commandOptions);
+  }
+
+  async execBinary(
+    binaryPath: string,
+    args: string[],
+    options: { stdin?: string; timeoutMs?: number; maxOutputBytes?: number } = {},
+  ): Promise<ExecResult> {
+    if (this.target.mode === "ssh") {
+      const cmd = [shellQuote(binaryPath), ...args.map(shellQuote)].join(" ");
+      return runSshCommand(this.target, `sh -lc ${shellQuote(cmd)}`, options);
+    }
+    if (process.platform !== "darwin") {
+      throw new Error(
+        `Target "${this.target.id}" is mode="local" but this controller is ${process.platform}, not macOS. Point it at your Mac with: t3nokvm init --target ${this.target.id} --host <mac-ip> --user <mac-user>`,
+      );
+    }
+    if (isAbsolute(binaryPath)) {
+      return runCommand(binaryPath, args, options);
+    }
+    const cmd = [shellQuote(binaryPath), ...args.map(shellQuote)].join(" ");
+    return runCommand("/bin/sh", ["-lc", cmd], options);
   }
 
   async withRfb<T>(fn: (client: RfbClient) => Promise<T>): Promise<T> {

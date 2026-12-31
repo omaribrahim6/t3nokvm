@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { TargetConfigSchema } from "../src/config/schema.js";
-import { inspectMacHealth } from "../src/macos/health.js";
+import { inspectMacHealth, isScreenLocked } from "../src/macos/health.js";
 import type { ExecResult } from "../src/transport/ssh.js";
 import type { TargetExecutor } from "../src/transport/target.js";
 
@@ -36,14 +36,30 @@ describe("inspectMacHealth", () => {
     expect(await failure("Host key verification failed.")).toMatch(/Run `ssh .*10\.0\.0\.7` once/);
   });
 
-  it("probes the configured RFB port", async () => {
+  it("probes the configured RFB port passively with netstat before falling back to nc", async () => {
     const { exec, scripts } = fakeExec(
       { stdout: "HOST=mac\nRFB_LISTEN=false\nPBOARD_OK=true\n", stderr: "", exitCode: 0 },
       5901,
     );
     const report = await inspectMacHealth(exec);
-    expect(scripts[0]).toContain("-iTCP:5901");
+    expect(scripts[0]).toContain("netstat -an -p tcp");
+    expect(scripts[0]).toContain("[.:]5901$");
+    expect(scripts[0]).toContain("nc -z 127.0.0.1 5901");
+    expect(scripts[0]).not.toContain("lsof");
     expect(scripts[0]).not.toContain("5900");
     expect(report.issues.join("\n")).toContain("TCP 5901");
+  });
+
+  it("treats unknown screen lock state as null instead of unlocked", async () => {
+    const { exec } = fakeExec({
+      stdout: "HOST=mac\nRFB_LISTEN=true\nPBOARD_OK=true\nSCREEN_LOCKED=unknown\n",
+      stderr: "",
+      exitCode: 0,
+    });
+    const report = await inspectMacHealth(exec);
+    expect(report.screenLocked).toBeNull();
+    expect(await isScreenLocked(fakeExec({ stdout: "unknown\n", stderr: "", exitCode: 0 }).exec)).toBeNull();
+    expect(await isScreenLocked(fakeExec({ stdout: "true\n", stderr: "", exitCode: 0 }).exec)).toBe(true);
+    expect(await isScreenLocked(fakeExec({ stdout: "false\n", stderr: "", exitCode: 0 }).exec)).toBe(false);
   });
 });

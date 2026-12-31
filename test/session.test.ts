@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
-import { SCREEN_LOCKED_TEST, SECURE_INPUT_PID_COMMAND } from "../src/macos/session.js";
+import { SCREEN_LOCKED_TEST, SCREEN_LOCK_STATE, SECURE_INPUT_PID_COMMAND } from "../src/macos/session.js";
 
 /** Runs a command as user 502 on a Mac whose kernel lists these sessions, as `ioreg` prints them. */
 function run(sessions: string[], command: string) {
@@ -28,6 +28,29 @@ describe.skipIf(process.platform === "win32")("reading the login session", () =>
     ["nobody is logged in", [], false],
   ])("knows the lock state when %s", (_name, sessions, isLocked) => {
     expect(run(sessions, SCREEN_LOCKED_TEST).status === 0).toBe(isLocked);
+  });
+
+  it.each([
+    ["this user's screen is locked", [`${locked},${me}`], "true"],
+    ["this user's screen is unlocked", [me], "false"],
+    ["nobody is logged in", [], "unknown"],
+  ])("prints tri-state lock status when %s", (_name, sessions, expected) => {
+    expect(run(sessions, SCREEN_LOCK_STATE).stdout.trim()).toBe(expected);
+  });
+
+  it("prints unknown when login has not finished yet", () => {
+    const res = spawnSync(
+      "/bin/sh",
+      ["-c", `ioreg() { printf '%s\\n' "$LIST"; }; id() { echo 502; }; ${SCREEN_LOCK_STATE}`],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          LIST: `+-o Root  <class IORegistryEntry>\n      "IOConsoleUsers" = ({"kCGSessionLoginDoneKey"=No,"kCGSSessionOnConsoleKey"=Yes,${me}})`,
+        },
+      },
+    );
+    expect(res.stdout.trim()).toBe("unknown");
   });
 
   it.each([

@@ -9,7 +9,7 @@ import {
 } from "../rfb/displays.js";
 import { encodeRgbaToPngAsync } from "../rfb/png.js";
 import { resolveSecret } from "../security/secrets.js";
-import { shellQuote, type TargetExecutor } from "../transport/target.js";
+import { isLocalExecutable, isLocalSocket, shellQuote, type TargetExecutor } from "../transport/target.js";
 import { getDesktopOrigin } from "./desktop.js";
 import {
   inspectMacHealth,
@@ -162,6 +162,9 @@ function validateDeltaY(deltaY: number): number {
   return deltaY;
 }
 
+const KARABINER_SOCK =
+  "/Library/Application Support/org.pqrs/tmp/rootonly/karabiner_virtual_hid_device_service.sock";
+
 export async function resolveEffectiveBackend(
   exec: TargetExecutor,
   requested: BackendType,
@@ -179,8 +182,11 @@ export async function resolveEffectiveBackend(
   // hardware HID if active+installed, otherwise native RFB (`screensharingd`).
   if (isProtectedContext) {
     const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
+    if (exec.target.mode === "local") {
+      return isLocalExecutable(vhidPath) && isLocalSocket(KARABINER_SOCK) ? "driverkit" : "rfb";
+    }
     const check = await exec.execShell(
-      `if [ -x ${shellQuote(vhidPath)} ] && [ -S "/Library/Application Support/org.pqrs/tmp/rootonly/karabiner_virtual_hid_device_service.sock" ]; then echo DRIVERKIT; else echo RFB; fi`,
+      `if [ -x ${shellQuote(vhidPath)} ] && [ -S ${shellQuote(KARABINER_SOCK)} ]; then echo DRIVERKIT; else echo RFB; fi`,
       { timeoutMs: 4000 },
     );
     return check.stdout.trim() === "DRIVERKIT" ? "driverkit" : "rfb";
@@ -306,8 +312,9 @@ export async function performClick(
   if (backend === "driverkit") {
     const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
     const point = await toQuartzPoint(exec, opts.x, opts.y);
-    const res = await exec.execShell(
-      `sudo -n ${shellQuote(vhidPath)} click --x ${point.x} --y ${point.y} --button ${button} --count ${clickCount}`,
+    const res = await exec.execBinary(
+      "/usr/bin/sudo",
+      ["-n", vhidPath, "click", "--x", String(point.x), "--y", String(point.y), "--button", button, "--count", String(clickCount)],
       { timeoutMs: 10000 },
     );
     if (res.exitCode !== 0) {
@@ -405,8 +412,9 @@ export async function performMove(
   if (backend === "driverkit") {
     const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
     const point = await toQuartzPoint(exec, opts.x, opts.y);
-    const res = await exec.execShell(
-      `sudo -n ${shellQuote(vhidPath)} move --x ${point.x} --y ${point.y}`,
+    const res = await exec.execBinary(
+      "/usr/bin/sudo",
+      ["-n", vhidPath, "move", "--x", String(point.x), "--y", String(point.y)],
       { timeoutMs: 10000 },
     );
     if (res.exitCode !== 0) {
@@ -521,9 +529,9 @@ export async function performTypeText(
 
   if (backend === "driverkit") {
     const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
-    const enterFlag = opts.pressEnter ? " --enter" : "";
-    const res = await exec.execShell(
-      `sudo -n ${shellQuote(vhidPath)} type${enterFlag}`,
+    const res = await exec.execBinary(
+      "/usr/bin/sudo",
+      ["-n", vhidPath, "type", ...(opts.pressEnter ? ["--enter"] : [])],
       { stdin: opts.text, timeoutMs: 15000 },
     );
     if (res.exitCode !== 0) {
@@ -576,8 +584,9 @@ export async function performKeyShortcut(
   }
   if (backend === "driverkit") {
     const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
-    const res = await exec.execShell(
-      `sudo -n ${shellQuote(vhidPath)} key ${shellQuote(opts.shortcut)}`,
+    const res = await exec.execBinary(
+      "/usr/bin/sudo",
+      ["-n", vhidPath, "key", opts.shortcut],
       { timeoutMs: 10000 },
     );
     if (res.exitCode !== 0) {
@@ -682,8 +691,9 @@ export async function performBrokeredUnlock(
       await verifyFocus("pre-injection focus re-check");
     }
     const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
-    const res = await exec.execShell(
-      `sudo -n ${shellQuote(vhidPath)} type --enter`,
+    const res = await exec.execBinary(
+      "/usr/bin/sudo",
+      ["-n", vhidPath, "type", "--enter"],
       { stdin: password, timeoutMs: 15000 },
     );
     if (res.exitCode !== 0) {
